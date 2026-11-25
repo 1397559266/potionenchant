@@ -33,7 +33,11 @@ public class VoidPowerEffect extends MobEffect {
 
     @SubscribeEvent
     public static void onLivingHurt(LivingHurtEvent event) {
-        // 检查伤害来源是否是生物
+        // 只在服务端结算：伤害事件双端都会触发，客户端执行这些改数值/回血逻辑只会产生
+        // "幽灵数值"（本地血量、伤害跳字与服务器不一致），服务端才是权威。
+        if (event.getEntity().level().isClientSide()) {
+            return;
+        }        // 检查伤害来源是否是生物
         if (event.getSource().getDirectEntity() instanceof LivingEntity attacker) {
             // 检查攻击者是否有虚空之力效果
             if (attacker.hasEffect(EffectRegistry.VOID_POWER.get())) {

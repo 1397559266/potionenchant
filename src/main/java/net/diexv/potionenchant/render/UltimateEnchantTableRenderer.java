@@ -16,6 +16,10 @@ public class UltimateEnchantTableRenderer implements BlockEntityRenderer<Ultimat
 
     private final ItemRenderer itemRenderer;
 
+    // 【性能】不要在每帧 render 时 new ItemStack；这两个栈只作为渲染输入，不会被修改。
+    private static final ItemStack BOTTLE_STACK = new ItemStack(ModItems.UNIVERSAL_POTION_BOTTLE.get());
+    private static final ItemStack BOOK_STACK = new ItemStack(ModItems.UNIVERSAL_ENCHANTMENT_BOOK.get());
+
     public UltimateEnchantTableRenderer(BlockEntityRendererProvider.Context context) {
         this.itemRenderer = context.getItemRenderer();
     }
@@ -27,7 +31,7 @@ public class UltimateEnchantTableRenderer implements BlockEntityRenderer<Ultimat
         float time = (blockEntity.time + partialTick) * 0.05f;
 
         // Render 3 orbiting Universal Potion Bottles
-        ItemStack bottleStack = new ItemStack(ModItems.UNIVERSAL_POTION_BOTTLE.get());
+        ItemStack bottleStack = BOTTLE_STACK;
         for (int i = 0; i < 3; i++) {
             poseStack.pushPose();
             poseStack.translate(0.5, 1.1, 0.5);
@@ -53,7 +57,7 @@ public class UltimateEnchantTableRenderer implements BlockEntityRenderer<Ultimat
         }
 
         // Render rotating Universal Enchantment Book at center
-        ItemStack bookStack = new ItemStack(ModItems.UNIVERSAL_ENCHANTMENT_BOOK.get());
+        ItemStack bookStack = BOOK_STACK;
         poseStack.pushPose();
         poseStack.translate(0.5, 1.3, 0.5);
 

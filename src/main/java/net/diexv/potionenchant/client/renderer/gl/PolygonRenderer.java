@@ -370,6 +370,10 @@ public class PolygonRenderer {
                             .setShaderState(RENDERTYPE_ENTITY_TRANSLUCENT_SHADER)
                             .setTextureState(new TextureStateShard(texture, false, false))
                             .setTransparencyState(LIGHTNING_TRANSPARENCY)
+                            // GUI（物品栏/快捷栏）里雪花粒子是围绕物品模型的 3D 四边形，
+                            // 没有朝向镜头的深度偏移就会被先画的面板/槽位背景按深度挡住
+                            // （表现为"粒子在物品栏里不显示/被盖住"）。与 HIGHLIGHT / UNLIT_ADDITIVE 保持一致。
+                            .setLayeringState(VIEW_OFFSET_Z_LAYERING)
                             .setCullState(NO_CULL)
                             .setLightmapState(LIGHTMAP)
                             .setOverlayState(OVERLAY)

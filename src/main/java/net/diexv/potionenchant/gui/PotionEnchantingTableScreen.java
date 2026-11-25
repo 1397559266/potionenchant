@@ -34,10 +34,13 @@ public class PotionEnchantingTableScreen extends Screen {
     private boolean cannotEnchant = false;
     private int optionRollCounter = 0;
 
-    private record InvItem(ItemStack stack, int invIndex, EquipmentSlot equipSlot) {}
+    private record InvItem(ItemStack stack, int invIndex, EquipmentSlot equipSlot, boolean cannotEnchant) {}
     private List<InvItem> invItems = new ArrayList<>();
     private int invScroll = 0;
     private ItemStack targetItem = ItemStack.EMPTY;
+    // 用槽位比较代替每帧 ItemStack.isSameItemSameTags 的深层 NBT 比较
+    private int targetInvIndex = -2;
+    private EquipmentSlot targetEquipSlot = null;
 
     private int leftX, leftY, leftW, leftH;
     private String tooltipText = "";
@@ -84,16 +87,17 @@ public class PotionEnchantingTableScreen extends Screen {
         invItems.clear();
         if (player == null) return;
         Inventory inv = player.getInventory();
+        // 只保存引用，避免每 15 tick 深拷贝一次全部 NBT（大背包/成捆物品会造成卡顿）
         for (int i = 0; i < 36; i++) {
             ItemStack stack = inv.getItem(i);
-            if (!stack.isEmpty()) invItems.add(new InvItem(stack.copy(), i, null));
+            if (!stack.isEmpty()) invItems.add(new InvItem(stack, i, null, cannotEnchantItem(stack)));
         }
         for (EquipmentSlot slot : new EquipmentSlot[]{EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET}) {
             ItemStack stack = player.getItemBySlot(slot);
-            if (!stack.isEmpty()) invItems.add(new InvItem(stack.copy(), -1, slot));
+            if (!stack.isEmpty()) invItems.add(new InvItem(stack, -1, slot, cannotEnchantItem(stack)));
         }
         ItemStack oh = player.getOffhandItem();
-        if (!oh.isEmpty()) invItems.add(new InvItem(oh.copy(), -1, EquipmentSlot.OFFHAND));
+        if (!oh.isEmpty()) invItems.add(new InvItem(oh, -1, EquipmentSlot.OFFHAND, cannotEnchantItem(oh)));
     }
 
     private boolean cannotEnchantItem(ItemStack stack) {
@@ -126,9 +130,14 @@ public class PotionEnchantingTableScreen extends Screen {
         Random rand = new Random(blockPos.hashCode() * 31L + optionRollCounter * 2654435761L + System.nanoTime() % 1000000);
         List<MobEffect> available = getFilteredEffects();
         if (available.isEmpty()) return;
+        // 【配置上限】书架/炼药锅只决定“能不能出现第 1~3 档”，最终等级必须再受
+        // max_potion_enchant_level 限制，否则服务端把上限设成 2 时客户端仍会显示/提交 3 级。
+        int maxLevelCfg = PotionEnchantManager.getMaxPotionEnchantLevel();
         for (int slot = 0; slot < 3; slot++) {
             if (pwr < slot + 1) continue;
             int level = slot == 0 ? 1 : (slot == 1 ? (pwr >= 2 ? 2 : 1) : (pwr >= 3 ? 3 : (pwr >= 2 ? 2 : 1)));
+            level = Math.min(level, maxLevelCfg);
+            if (level <= 0) continue;
             MobEffect effect = available.get(rand.nextInt(available.size()));
             PotionOption opt = new PotionOption();
             opt.effect = effect; opt.level = level; opt.cost = level; opt.clue = getClueText(rand);
@@ -244,13 +253,14 @@ public class PotionEnchantingTableScreen extends Screen {
             InvItem item = invItems.get(i);
             int idx = i - invScroll * cols;
             int sx = rightX + 6 + (idx % cols) * cell, sy = gridY + (idx / cols) * cell;
-            boolean isTarget = !targetItem.isEmpty() && ItemStack.isSameItemSameTags(targetItem, item.stack);
+            boolean isTarget = !targetItem.isEmpty() && item.invIndex == targetInvIndex
+                    && item.equipSlot == targetEquipSlot;
             drawSlot(g, sx, sy, cell, item.stack, mouseX, mouseY, isTarget);
             g.renderItem(item.stack, sx + 1, sy + 1);
             g.renderItemDecorations(font, item.stack, sx + 1, sy + 1);
             if (mouseX >= sx && mouseX < sx + cell && mouseY >= sy && mouseY < sy + cell)
                 g.renderTooltip(font, item.stack, mouseX, mouseY);
-            if (cannotEnchantItem(item.stack))
+            if (item.cannotEnchant)
                 g.fill(sx + 1, sy + 1, sx + cell - 1, sy + cell - 1, 0x80FF0000);
         }
         renderScrollbar(g, rightX + rightW - 6, gridY, visRows * cell, (invItems.size() + cols - 1) / cols, visRows, invScroll);
@@ -345,8 +355,10 @@ public class PotionEnchantingTableScreen extends Screen {
             int idx = (invScroll + row) * cols + col;
             if (col >= 0 && col < cols && idx >= 0 && idx < invItems.size()) {
                 InvItem clicked = invItems.get(idx);
-                if (cannotEnchantItem(clicked.stack)) return true;
+                if (clicked.cannotEnchant) return true;
                 targetItem = clicked.stack.copy();
+                targetInvIndex = clicked.invIndex;
+                targetEquipSlot = clicked.equipSlot;
                 selectedSlot = -1;
                 regenerateOptions();
             }
@@ -361,7 +373,8 @@ public class PotionEnchantingTableScreen extends Screen {
         }
         // Target slot click -> clear
         if (zmx >= rightX + 6 && zmx < rightX + 30 && zmy >= tgtY + 10 && zmy < tgtY + 34) {
-            targetItem = ItemStack.EMPTY; selectedSlot = -1; regenerateOptions(); return true;
+            targetItem = ItemStack.EMPTY; targetInvIndex = -2; targetEquipSlot = null;
+            selectedSlot = -1; regenerateOptions(); return true;
         }
         return super.mouseClicked(zmx, zmy, btn);
     }
@@ -380,7 +393,9 @@ public class PotionEnchantingTableScreen extends Screen {
             if (!has && count >= PotionEnchantConfig.SERVER.maxAllEnchants.get()) return;
         }
         int existingLvl = getExistingLevel(opt.effect);
-        int newLvl = Math.max(opt.level, existingLvl + 1);
+        int maxLevelCfg = PotionEnchantManager.getMaxPotionEnchantLevel();
+        int newLvl = Math.min(maxLevelCfg, Math.max(opt.level, existingLvl + 1));
+        if (newLvl <= existingLvl || newLvl <= 0) return;
         List<BonusEffect> bonuses = new ArrayList<>();
         Random rand = new Random(player.getEnchantmentSeed() ^ blockPos.hashCode() ^ slot ^ (int)System.currentTimeMillis());
         float bonusChance = power / 12f;
@@ -389,10 +404,14 @@ public class PotionEnchantingTableScreen extends Screen {
             available.remove(opt.effect);
             if (!available.isEmpty()) {
                 MobEffect bonusEff = available.get(rand.nextInt(available.size()));
-                bonuses.add(new BonusEffect(bonusEff, rand.nextInt(opt.level) + 1));
+                int bonusLevel = Math.min(maxLevelCfg, rand.nextInt(opt.level) + 1);
+                if (bonusLevel > 0) bonuses.add(new BonusEffect(bonusEff, bonusLevel));
                 if (power >= 3 && rand.nextFloat() < bonusChance * 0.5f) {
                     available.remove(bonusEff);
-                    if (!available.isEmpty()) bonuses.add(new BonusEffect(available.get(rand.nextInt(available.size())), rand.nextInt(opt.level) + 1));
+                    if (!available.isEmpty()) {
+                        int second = Math.min(maxLevelCfg, rand.nextInt(opt.level) + 1);
+                        if (second > 0) bonuses.add(new BonusEffect(available.get(rand.nextInt(available.size())), second));
+                    }
                 }
             }
         }

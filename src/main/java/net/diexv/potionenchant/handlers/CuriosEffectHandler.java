@@ -27,7 +27,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
-@Mod.EventBusSubscriber
 public class CuriosEffectHandler {
 
     private final Map<UUID, Map<String, Integer>> playerEffectTimers = new HashMap<>();

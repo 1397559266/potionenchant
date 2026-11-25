@@ -52,6 +52,15 @@ public final class CosmicBakeModel implements BakedModel {
     private LivingEntity entity;
     private ClientLevel world;
 
+    // 【性能】mask 贴图解析 & 烘焙结果缓存。
+    // 这些数据只跟模型/贴图有关，跟帧无关；以前每次 renderItem 都重新解析 atlas sprite、
+    // 重新 processFrames + bakeQuad，终极附魔台一次渲染 3 瓶 1 书 + 物品栏里的所有宇宙物品，
+    // 每帧要重复烘焙几十~几百次，直接导致打开界面后帧率崩到个位数。
+    private List<TextureAtlasSprite> cachedMaskSprites;
+    private List<BakedQuad> cachedFlatMaskQuads;
+    private final Map<BakedModel, List<BakedQuad>> blockLayerCache = new IdentityHashMap<>();
+    private final Map<BakedModel, List<BakedQuad>> blockOverlayCache = new IdentityHashMap<>();
+
     public static boolean isBlockContext(ItemDisplayContext context) {
         return switch (context) {
             case THIRD_PERSON_LEFT_HAND, THIRD_PERSON_RIGHT_HAND,
@@ -199,41 +208,65 @@ public final class CosmicBakeModel implements BakedModel {
 
             // 3D 方块型模型
             if (model.isGui3d() && isBlockContext(transformType)) {
-                List<BakedQuad> blockLayer = new ArrayList<>();
-                RandomSource random = RandomSource.create();
-                for (Direction direction : Direction.values()) {
-                    blockLayer.addAll(model.getQuads(null, direction, random));
+                // 防止某些模组的 overrides 每次都给新 BakedModel 时缓存无限增长
+                if (blockOverlayCache.size() > 8) {
+                    blockOverlayCache.clear();
+                    blockLayerCache.clear();
                 }
-
-                List<TextureAtlasSprite> maskSprites = new ArrayList<>();
-                for (ResourceLocation res : maskSprite) {
-                    maskSprites.add(mc.getTextureAtlas(InventoryMenu.BLOCK_ATLAS).apply(res));
-                }
-
-                List<BakedQuad> overlayQuads = new ArrayList<>();
-                for (BakedQuad base : blockLayer) {
-                    for (TextureAtlasSprite sprite : maskSprites) {
-                        overlayQuads.add(textureQuadBestEffort(base, sprite));
+                List<BakedQuad> overlayQuads = blockOverlayCache.computeIfAbsent(model, baked -> {
+                    List<BakedQuad> blockLayer = blockLayerCache.computeIfAbsent(baked, m -> {
+                        List<BakedQuad> layer = new ArrayList<>();
+                        RandomSource random = RandomSource.create();
+                        for (Direction direction : Direction.values()) {
+                            layer.addAll(m.getQuads(null, direction, random));
+                        }
+                        return layer;
+                    });
+                    List<TextureAtlasSprite> maskSprites = getMaskSprites();
+                    List<BakedQuad> overlays = new ArrayList<>(blockLayer.size() * maskSprites.size());
+                    for (BakedQuad base : blockLayer) {
+                        for (TextureAtlasSprite sprite : maskSprites) {
+                            overlays.add(textureQuadBestEffort(base, sprite));
+                        }
                     }
-                }
+                    return overlays;
+                });
                 mc.getItemRenderer().renderQuadList(pStack, buffersBuffer, overlayQuads, stack, packedLight, packedOverlay);
             } else {
                 // 平面/精灵层模型（书、药水瓶、剑/code）—— 源项目 bakeMaskQuads
-                LinkedList<BakedQuad> quads = new LinkedList<>();
-                List<TextureAtlasSprite> atlasSprite = new ArrayList<>();
-                for (ResourceLocation res : maskSprite) {
-                    atlasSprite.add(mc.getTextureAtlas(InventoryMenu.BLOCK_ATLAS).apply(res));
-                }
-                for (int i = 0; i < atlasSprite.size(); i++) {
-                    quads.addAll(bakeMaskQuads(atlasSprite.get(i), i));
-                }
-                mc.getItemRenderer().renderQuadList(pStack, buffersBuffer, quads, stack, packedLight, packedOverlay);
+                mc.getItemRenderer().renderQuadList(pStack, buffersBuffer, getFlatMaskQuads(), stack, packedLight, packedOverlay);
             }
         } finally {
             if (!lateRender && buffers instanceof MultiBufferSource.BufferSource source) {
                 source.endBatch(renderType);
             }
         }
+    }
+
+    /** atlas sprite 只解析一次（模型重载会重新创建本对象，因此不会拿到过期 sprite） */
+    private List<TextureAtlasSprite> getMaskSprites() {
+        if (cachedMaskSprites == null) {
+            Minecraft mc = Minecraft.getInstance();
+            List<TextureAtlasSprite> sprites = new ArrayList<>(maskSprite.size());
+            for (ResourceLocation res : maskSprite) {
+                sprites.add(mc.getTextureAtlas(InventoryMenu.BLOCK_ATLAS).apply(res));
+            }
+            cachedMaskSprites = sprites;
+        }
+        return cachedMaskSprites;
+    }
+
+    /** 平面 mask 层只烘焙一次 */
+    private List<BakedQuad> getFlatMaskQuads() {
+        if (cachedFlatMaskQuads == null) {
+            List<TextureAtlasSprite> sprites = getMaskSprites();
+            List<BakedQuad> quads = new ArrayList<>();
+            for (int i = 0; i < sprites.size(); i++) {
+                quads.addAll(bakeMaskQuads(sprites.get(i), i));
+            }
+            cachedFlatMaskQuads = quads;
+        }
+        return cachedFlatMaskQuads;
     }
 
     private static boolean supportsLateRenderType(RenderType renderType) {

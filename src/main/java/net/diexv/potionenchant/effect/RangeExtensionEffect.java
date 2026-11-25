@@ -51,6 +51,22 @@ public class RangeExtensionEffect extends MobEffect {
         }
     }
 
+    /**
+     * 每 tick 幂等重加一次修饰符 —— 与 {@code AgilityEffect} 完全同一个原因：
+     * 服务端是走 {@code addEffect()} 会触发 {@code MobEffectEvent.Added}，客户端的效果则是网络同步
+     * 过来的（{@code LivingEntity#forceAddEffect()}），**不触发该事件** → 客户端玩家的
+     * {@code BLOCK_REACH}/{@code ENTITY_REACH} 少这一份加成，而交互距离的射线检测是在客户端预测的，
+     * 于是表现为"距离延展药水无效 / 双端不一致"。
+     */
+    @SubscribeEvent
+    public static void onLivingUpdate(net.minecraftforge.event.entity.living.LivingEvent.LivingTickEvent event) {
+        if (event.getEntity() instanceof Player player &&
+                player.hasEffect(net.diexv.potionenchant.EffectRegistry.RANGE_EXTENSION.get())) {
+            applyRangeModifiers(player,
+                    player.getEffect(net.diexv.potionenchant.EffectRegistry.RANGE_EXTENSION.get()).getAmplifier());
+        }
+    }
+
     private static void applyRangeModifiers(Player player, int amplifier) {
         // 计算增加的格数：每级增加0.5格
         double rangeIncrease = (amplifier + 1) * (double)EffectConfigValues.CONFIG.rangeExtensionIncreasePerLevel.get();

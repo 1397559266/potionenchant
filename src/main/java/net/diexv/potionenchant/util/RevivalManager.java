@@ -10,6 +10,7 @@ import net.diexv.potionenchant.mixin.accessor.SynchedEntityDataAccessor;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
 import net.minecraft.network.protocol.game.ClientboundContainerSetSlotPacket;
 import net.minecraft.network.protocol.game.ClientboundSetHealthPacket;
 import net.minecraft.network.protocol.game.ClientboundCooldownPacket;
@@ -37,6 +38,11 @@ import net.minecraft.world.phys.Vec3;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import sun.misc.Unsafe;
+import top.theillusivec4.curios.api.CuriosApi;
+import top.theillusivec4.curios.api.CuriosCapability;
+import top.theillusivec4.curios.api.type.capability.ICuriosItemHandler;
+import top.theillusivec4.curios.api.type.inventory.ICurioStacksHandler;
+import top.theillusivec4.curios.api.type.inventory.IDynamicStackHandler;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -152,8 +158,24 @@ public final class RevivalManager {
      * 重生就会走原版 keepEverything=false —— 掉落已经被我们吞掉、背包又不保留
      * = **物品凭空消失**。所以拦掉落时必须把"这次要保留背包"记下来，由重生回调消费。
      */
-    private static final Map<UUID, Long> KEEP_INVENTORY_UNTIL = new ConcurrentHashMap<>();
-    private static final long KEEP_INVENTORY_MS = 15_000L;
+    /**
+     * "这次重生的背包一定保留"的承诺。
+     * <p><b>必须绑定到"当次死亡"</b>：原来只按 UUID 存一个 15 秒的墙钟窗口，高频连续复活时
+     * 承诺可能不会被消费（我们自己的原地复活不走 {@code PlayerList#respawn}），残留下来被
+     * **后面某一次真死亡**读到 → 强制 {@code keepEverything=true} → 那一次的原版掉落已经发生
+     * （物品在地上）+ 背包又被保留 = **同一批物品两份**。
+     * <p>现在用<b>死亡身份</b>（该玩家最近一次死亡的游戏刻）来判定，而不是用时间窗口：
+     * 只有"承诺的死亡刻 == 最近一次死亡刻"才算数。这样既不会跨死亡误配（杜绝复制），
+     * 也不需要把窗口收得很短（真死亡时玩家可能在死亡界面停留很久，窗口太短会导致物品消失）。
+     */
+    private static final Map<UUID, KeepPromise> KEEP_INVENTORY_PROMISE = new ConcurrentHashMap<>();
+    /** 该玩家最近一次"被我们吞掉掉落"的死亡刻（用于死亡身份比对，以及还原时的自检告警） */
+    private static final Map<UUID, Long> LAST_SUPPRESSED_DEATH_TICK = new ConcurrentHashMap<>();
+    /** 承诺的墙钟兜底上限（只用于防止无限期残留；身份比对才是判定依据） */
+    private static final long KEEP_PROMISE_MAX_MS = 120_000L;
+
+    /** 一次死亡的"保留背包"承诺：记录创建时的 tick 与墙钟 */
+    private record KeepPromise(long tick, long millis) {}
 
     private RevivalManager() {}
 
@@ -252,15 +274,34 @@ public final class RevivalManager {
         }
         // 拦下掉落 = 同时承诺"这次重生的背包一定保留"：把承诺记下来，由 onPlayerListRespawn 消费
         // 并强制 keepEverything=true。否则若重生时复活能力刚好消失，就会出现
-        // "掉落被吞 + 背包不保留" → 物品凭空消失（见 KEEP_INVENTORY_UNTIL 注释）。
-        KEEP_INVENTORY_UNTIL.put(player.getUUID(), System.currentTimeMillis() + KEEP_INVENTORY_MS);
+        // "掉落被吞 + 背包不保留" → 物品凭空消失。
+        // 承诺用"死亡刻"作为身份：这样即使玩家在死亡界面停留很久也不会失效（不会丢物品），
+        // 同时陈旧的承诺无法匹配到后来那次死亡（不会复制）。
+        long deathTick = player.level().getGameTime();
+        KEEP_INVENTORY_PROMISE.put(player.getUUID(), new KeepPromise(deathTick, System.currentTimeMillis()));
+        LAST_SUPPRESSED_DEATH_TICK.put(player.getUUID(), deathTick);
         return true;
     }
 
-    /** 消费"掉落已被拦截"的承诺；过期或不存在返回 false */
-    private static boolean takeKeepInventoryPromise(UUID id) {
-        Long until = KEEP_INVENTORY_UNTIL.remove(id);
-        return until != null && System.currentTimeMillis() <= until;
+    /**
+     * 消费"掉落已被拦截"的承诺：按<b>死亡身份</b>判定 —— 只有承诺的死亡刻等于该玩家最近一次
+     * 被拦截掉落的死亡刻才算数。陈旧承诺一律丢弃并留日志（旧实现会把它当成当次死亡而复制物品）。
+     */
+    private static boolean takeKeepInventoryPromise(UUID id, ServerPlayer player) {
+        KeepPromise promise = KEEP_INVENTORY_PROMISE.remove(id);
+        if (promise == null) {
+            return false;
+        }
+        Long lastSuppressed = LAST_SUPPRESSED_DEATH_TICK.get(id);
+        long nowMs = System.currentTimeMillis();
+        boolean sameDeath = lastSuppressed != null && lastSuppressed == promise.tick()
+                && (nowMs - promise.millis()) <= KEEP_PROMISE_MAX_MS;
+        if (!sameDeath) {
+            LOGGER.warn("[Revival] 丢弃一条陈旧的'保留背包'承诺（不属于当次死亡）：承诺刻={}，最近被拦截刻={}，毫秒差={}；"
+                    + "若它在旧实现下被消费，就会造成'掉落 + 背包'双份物品",
+                    promise.tick(), lastSuppressed, nowMs - promise.millis());
+        }
+        return sameDeath;
     }
 
     // ==================== 维度伪装（消除外维度复活时的加载界面） ====================
@@ -318,7 +359,7 @@ public final class RevivalManager {
         }
         UUID id = player.getUUID();
         // 先消费"掉落已被拦截"的承诺：无论这次走哪条分支，都不能让它残留下来影响后面的**真死亡**
-        boolean keepInventoryPromised = takeKeepInventoryPromise(id);
+        boolean keepInventoryPromised = takeKeepInventoryPromise(id, player);
         if (REVIVING.contains(id) || RESTORING.contains(id)) {
             return true;   // 我们自己发起的真重生：本次就是它，强制保留数据
         }
@@ -1070,6 +1111,53 @@ public final class RevivalManager {
                 && XArmorEnchantmentManager.getEnchantmentLevel(player, EffectRegistry.REVIVAL.get()) > 0;
     }
 
+    /** 供 Forge 兼容层（Curios 掉落规则 / 死亡事件兜底）查询 */
+    public static boolean hasRevivalAbility(ServerPlayer player) {
+        return player != null && !player.level().isClientSide() && canRevive(player);
+    }
+
+    /** 是否已经为"当前这次死亡"抓过快照（掉落兜底只在这种情况下才允许取消/保留） */
+    public static boolean hasPendingDeathSnapshot(ServerPlayer player) {
+        return player != null && SNAPSHOTS.containsKey(player.getUUID());
+    }
+
+    /**
+     * Forge {@code LivingDeathEvent} 兜底。
+     *
+     * <p>本模组的主路径是 agent 注入 {@code ServerPlayer#die} 头部；但在某些整合包里，
+     * 别的模组（例如神秘遗物对 {@code LivingEntity} 的 Mixin）会与字节码注入争抢同一个类，
+     * 导致 die 注入没有生效。此时真正死亡会照常执行：
+     * Enigmatic Legacy 这类模组会在 {@code LivingDeathEvent} 里把卷轴/七咒等物品
+     * 变成永久掉落物或从 Curios 槽位里清掉。
+     *
+     * <p>这里在事件层做一次**语义相同**的兜底：只要玩家身上确实有重生能力，
+     * 就在任何死亡掉落/其他模组的死亡处理之前抓快照并接管，然后取消死亡事件。
+     * 如果 die 注入正常，这个方法根本不会被调用（注入已经在事件之前 return）。
+     *
+     * @return true 表示本次死亡已由模组接管，调用方应取消事件
+     */
+    public static boolean handleForgeDeath(ServerPlayer player) {
+        if (player == null || player.level().isClientSide()) {
+            return false;
+        }
+        UUID id = player.getUUID();
+        if (REVIVING.contains(id) || RESTORING.contains(id)) {
+            return false;   // 我们自己的真重生/还原流程，不要二次接管
+        }
+        if (!canRevive(player)) {
+            return false;
+        }
+        if (SNAPSHOTS.containsKey(id) || PENDING_RESTORE.containsKey(id)) {
+            return true;    // 已有快照/外部重生待还原，事件直接取消即可
+        }
+        MinecraftServer server = player.getServer();
+        if (server == null) {
+            return false;
+        }
+        triggerRevive(player, "LivingDeathEvent 兜底", server);
+        return true;
+    }
+
     /** 诊断日志（节流 5s）：区分"钩子没挂上"与"命中了但当时没有复活状态" */
     private static void logSkip(String hook, ServerPlayer player, String why) {
         long now = System.currentTimeMillis();
@@ -1166,7 +1254,7 @@ public final class RevivalManager {
         RESPAWN_BURST.remove(id);
         CLIENT_RESPAWN_ALLOWED.remove(id);
         LAST_GOOD_MAX_HEALTH.remove(id);
-        KEEP_INVENTORY_UNTIL.remove(id);
+        KEEP_INVENTORY_PROMISE.remove(id);
         String prefix = id + "|";
         SKIP_LOG.keySet().removeIf(k -> k.startsWith(prefix));
     }
@@ -1246,7 +1334,7 @@ public final class RevivalManager {
      * 全套护甲附魔），下一 tick 的 {@link #onPlayerTick} 会立刻从实体效果重新写入注册表。
      */
     private static void endReviveState(UUID id) {
-        KEEP_INVENTORY_UNTIL.remove(id);
+        KEEP_INVENTORY_PROMISE.remove(id);
         ReviveState st = REGISTRY.get(id);
         if (st == null || st.triggerTick < 0L) {
             // 不是"我们接管的这次复活"（例如别的 mod 对仍有复活能力的玩家调 respawn）：
@@ -1270,6 +1358,25 @@ public final class RevivalManager {
         RESTORING.add(id);
         try {
             LOGGER.info("[Revival] [{}] 快照（死亡瞬间）: {}", why, describeSnapshot(snap));
+            // ── 结构性防复制 ──────────────────────────────────────────────────────────
+            // 只有"本次死亡的掉落确实被我们拦截"时才把快照里的背包灌回去。
+            // 拦截记录是一次性的：读走即消费。
+            //   · 有记录 → 掉落被吞、背包没被清空 → 灌回快照背包是正确的（也防止能力消失导致物品消失）。
+            //   · 无记录 → 说明 dropAllDeathLoot 的注入没生效或时序错过，原版已经把物品掉在地上了，
+            //     此时若再灌回快照背包 = 同一批物品两份。所以保留"当前背包"，
+            //     物品就留在它本该在的地方（地上，可拾回），与一次普通死亡一致。
+            boolean dropSuppressed = LAST_SUPPRESSED_DEATH_TICK.remove(id) != null;
+            ListTag liveInventory = null;
+            if (!dropSuppressed) {
+                try {
+                    liveInventory = player.getInventory().save(new ListTag());
+                } catch (Throwable t) {
+                    LOGGER.error("[Revival] 保存当前背包失败（将按快照还原，存在复制风险）", t);
+                }
+                LOGGER.warn("[Revival] [{}] 本次还原没有'掉落已被拦截'的记录（注入未生效 / 时序错过）："
+                        + "按防复制策略**不灌回快照背包**，保留当前背包 —— 物品应已掉在地上，可拾回；"
+                        + "不会出现'地上 + 背包'两份", why);
+            }
             LOGGER.info("[Revival] [{}] 还原前：{}", why, describeExact(player));
 
             // 1) NBT 语义级全量恢复（Pos/Rotation/Inventory/EnderItems/XP/Food/Attributes/Effects/ForgeCaps…）
@@ -1277,6 +1384,18 @@ public final class RevivalManager {
                 player.load(snap.tag.copy());
             } catch (Throwable t) {
                 LOGGER.error("[Revival] NBT 恢复失败", t);
+            }
+            // 1.2) Curios 饰品栏独立恢复：ForgeCaps 里的 Curios 数据已经在抓快照时摘掉，
+            //      这里在玩家对象完整之后显式写回，避免 load 过程中槽位未就绪导致饰品被卸下。
+            restoreCurios(player, snap.curios, why);
+            // 1.5) 未被拦截掉落时：把"当前背包"写回，覆盖快照背包（防复制）
+            if (liveInventory != null) {
+                try {
+                    player.getInventory().load(liveInventory);
+                    player.inventoryMenu.broadcastChanges();
+                } catch (Throwable t) {
+                    LOGGER.error("[Revival] 写回当前背包失败（可能出现复制）", t);
+                }
             }
 
             // 2) NBT 覆盖不到的瞬态字段（abilities/itemCooldowns/useItem/attackStrengthTicker…）用 Unsafe 搬运
@@ -1700,6 +1819,111 @@ public final class RevivalManager {
         }
     }
 
+    // ==================== Curios（饰品）兼容 ====================
+
+    /**
+     * 抓取 Curios 栏的独立 NBT 快照。
+     *
+     * <p>死亡瞬间（die 注入 / LivingDeathEvent 兜底）饰品一定还在槽位里，
+     * 这里把它们完整保存下来；还原时在 {@code Entity#load} 之后显式写回，
+     * 不再依赖 ForgeCaps 在 load 过程中的时序。
+     */
+    private static CompoundTag captureCurios(ServerPlayer player) {
+        try {
+            ICuriosItemHandler handler = CuriosApi.getCuriosInventory(player).resolve().orElse(null);
+            if (handler == null) {
+                return null;
+            }
+            if (handler.writeTag() instanceof CompoundTag tag) {
+                return tag.copy();
+            }
+        } catch (Throwable t) {
+            LOGGER.warn("[Revival] 抓取 Curios 快照失败（忽略，后续按 ForgeCaps 恢复）：{}", t.toString());
+        }
+        return null;
+    }
+
+    /**
+     * 从实体 NBT 的 ForgeCaps 里摘掉 Curios 能力。
+     *
+     * <p>Forge 的能力键名来自 {@code Capability#getName()}（Curios 5.x 实测为
+     * {@code curios:inventory}；不同分支也可能是接口全限定名，所以两种都移除）。
+     * 保留这个键会让 {@code Entity#load -> deserializeCaps -> CuriosInventory.readTag}
+     * 在玩家对象还没完全就绪时执行，部分槽位识别失败时 Curios 会把饰品丢进
+     * {@code invalidStacks}，然后塞进玩家背包（即“重生后饰品被强制卸下”）。
+     */
+    private static void stripCuriosFromForgeCaps(CompoundTag tag) {
+        if (tag == null || !tag.contains("ForgeCaps", 10)) {
+            return;
+        }
+        CompoundTag caps = tag.getCompound("ForgeCaps");
+        String key = CuriosCapability.INVENTORY.getName();
+        caps.remove(key);
+        // 兼容极少数按 "curios:inventory" 存键的旧版本/分支
+        caps.remove("curios:inventory");
+    }
+
+    /**
+     * 还原 Curios 栏：放在 {@code player.load(...)} 之后执行，此时新玩家已经注册进 level，
+     * 槽位类型一定可用；若槽位数据异常则跳过（宁可保留 Curios 自己 clone 过来的数据，
+     * 也不要触发 invalidStacks → 把饰品塞进背包）。
+     */
+    private static void restoreCurios(ServerPlayer player, CompoundTag curios, String why) {
+        if (player == null || curios == null || curios.isEmpty()) {
+            return;
+        }
+        try {
+            if (CuriosApi.getEntitySlots(player).isEmpty()) {
+                LOGGER.warn("[Revival] [{}] Curios 槽位数据尚未就绪，跳过独立恢复（保留 clone 数据）", why);
+                return;
+            }
+            ICuriosItemHandler handler = CuriosApi.getCuriosInventory(player).resolve().orElse(null);
+            if (handler == null) {
+                return;
+            }
+            // Curios 自己在 PlayerEvent.Clone 里也会复制一次饰品栏。若当前已经有任何饰品，
+            // 说明 clone 已经成功，不要再 readTag 一遍 —— 部分饰品会在 deserialize/equip
+            // 回调里注册属性修饰符，重复写入可能导致修饰符叠加。
+            if (hasAnyCurio(handler)) {
+                LOGGER.info("[Revival] [{}] Curios 饰品栏已由 clone 恢复，跳过重复写入", why);
+                return;
+            }
+            handler.readTag(curios.copy());
+            LOGGER.info("[Revival] [{}] 已恢复 Curios 饰品栏快照", why);
+        } catch (Throwable t) {
+            LOGGER.error("[Revival] [{}] 恢复 Curios 饰品栏失败（保留 clone 数据）", why, t);
+        }
+    }
+
+    /**
+     * 当前 Curios 栏里是否已经有任何物品（含外观槽）。
+     * 用于判断 clone 是否已经恢复过饰品，避免重复 readTag。
+     */
+    private static boolean hasAnyCurio(ICuriosItemHandler handler) {
+        try {
+            for (ICurioStacksHandler stacksHandler : handler.getCurios().values()) {
+                if (hasAnyStack(stacksHandler.getStacks()) || hasAnyStack(stacksHandler.getCosmeticStacks())) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+            // 读不到就当没有：宁可多写一次，也不要把饰品弄丢
+        }
+        return false;
+    }
+
+    private static boolean hasAnyStack(IDynamicStackHandler stacks) {
+        if (stacks == null) {
+            return false;
+        }
+        for (int i = 0; i < stacks.getSlots(); i++) {
+            if (!stacks.getStackInSlot(i).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // ==================== 快照 ====================
 
     /**
@@ -1757,6 +1981,16 @@ public final class RevivalManager {
     private static final class Snapshot {
 
         final CompoundTag tag;
+        /**
+         * Curios（饰品）栏的独立快照。
+         *
+         * <p>为什么不能只依赖 {@code tag} 里的 ForgeCaps：
+         * {@code Entity#load} 触发 Curios 的 {@code readTag} 时，如果此刻某些槽位类型
+         * 还没准备好 / 槽位数量与存档不一致，Curios 会把对应饰品塞进 invalidStacks，
+         * 随后由 {@code handleInvalidStacks()} 放进玩家背包 —— 表现就是“重生后饰品被强制卸下”。
+         * 所以这里单独保存，并在 {@code load} 之后、玩家已完整初始化时再显式恢复。
+         */
+        final CompoundTag curios;
         final ResourceKey<Level> dimension;
         final int amplifier;
         final int durationTicks;
@@ -1789,12 +2023,13 @@ public final class RevivalManager {
         final Vec3 motion;
         long triggerTick = -1L;
 
-        private Snapshot(CompoundTag tag, ResourceKey<Level> dimension, int amplifier, int durationTicks,
+        private Snapshot(CompoundTag tag, CompoundTag curios, ResourceKey<Level> dimension, int amplifier, int durationTicks,
                          boolean ambient, boolean visible, boolean showIcon, float preDeathHealth,
                          Entity vehicle, List<Entity> passengers, ItemStack carried, Placement placement,
                          double x, double y, double z,
                          float yRot, float xRot, float yHeadRot, float yBodyRot, Vec3 motion) {
             this.tag = tag;
+            this.curios = curios;
             this.dimension = dimension;
             this.amplifier = amplifier;
             this.durationTicks = durationTicks;
@@ -1819,6 +2054,12 @@ public final class RevivalManager {
         static Snapshot capture(ServerPlayer player, ReviveState state) {
             CompoundTag tag = new CompoundTag();
             player.saveWithoutId(tag);
+            // 先单独抓 Curios：随后会把 ForgeCaps 里的 Curios 数据摘掉，
+            // 避免 Entity#load 在“槽位还没准备好”的时刻把饰品移进背包。
+            CompoundTag curios = captureCurios(player);
+            if (curios != null) {
+                stripCuriosFromForgeCaps(tag);
+            }
 
             // 血量：实时值优先（血量写入注入点在新值落库前回调），其次 hurt 缓存
             float live = player.getHealth();
@@ -1849,7 +2090,7 @@ public final class RevivalManager {
             // 之后 respawn 与还原都只按这个 Placement 执行，不再临时决定。
             Placement placement = resolvePlacement(player);
 
-            return new Snapshot(tag, player.level().dimension(), amplifier, duration,
+            return new Snapshot(tag, curios, player.level().dimension(), amplifier, duration,
                     ambient, visible, showIcon, health,
                     player.getVehicle(), new ArrayList<>(player.getPassengers()), carried, placement,
                     player.getX(), player.getY(), player.getZ(),

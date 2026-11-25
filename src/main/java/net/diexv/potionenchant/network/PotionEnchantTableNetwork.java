@@ -66,26 +66,20 @@ public class PotionEnchantTableNetwork {
         static void handle(ApplyEffectPacket p, Supplier<NetworkEvent.Context> ctx) {
             ctx.get().enqueueWork(() -> {
                 ServerPlayer sp = ctx.get().getSender();
-                if (sp == null || p.effect == null) return;
-
-                // Validate and deduct XP on server
-                if (!sp.isCreative()) {
-                    if (sp.experienceLevel < p.cost) return;
-                    sp.giveExperienceLevels(-p.cost);
-                }
+                if (sp == null || p.effect == null || p.target == null || p.target.isEmpty()) return;
 
                 // Blacklist check (server-side defense)
                 ResourceLocation effectRL = net.minecraftforge.registries.ForgeRegistries.MOB_EFFECTS.getKey(p.effect);
                 if (effectRL != null && PotionEnchantConfig.isEffectBlacklisted(effectRL)) return;
-                
-                // Level cap check
-                int maxLvl = PotionEnchantConfig.SERVER.maxPotionEnchantLevel.get();
-                if (p.level > maxLvl) return;
+
+                // Level cap check：服务端配置是唯一权威，客户端传来的等级一律 clamp。
+                int level = PotionEnchantManager.clampPotionLevel(p.level);
+                if (level <= 0) return;
 
                 // Check enchant limits
                 List<PotionEnchantData> existing = PotionEnchantManager.getPotionEnchantments(p.target);
                 for (PotionEnchantData ed : existing) {
-                    if (ed.getEffect() == p.effect && ed.getAmplifier() + 1 >= p.level) return;
+                    if (ed.getEffect() == p.effect && ed.getAmplifier() + 1 >= level) return;
                 }
                 if (PotionEnchantConfig.SERVER.limitAllEnchants.get()) {
                     long count = existing.stream().map(PotionEnchantData::getEffect).distinct().count();
@@ -93,17 +87,31 @@ public class PotionEnchantTableNetwork {
                     if (!has && count >= PotionEnchantConfig.SERVER.maxAllEnchants.get()) return;
                 }
 
+                // 经验校验/扣除放在所有校验之后：以前先扣经验再检查等级上限，
+                // 被上限拒绝时经验已经没了（“设了上限但还会扣经验”）。
+                // 费用以客户端显示为准，但绝不能超过实际应用的等级。
+                int cost = Math.max(0, Math.min(p.cost, level));
+                if (!sp.isCreative()) {
+                    if (sp.experienceLevel < cost) return;
+                    sp.giveExperienceLevels(-cost);
+                }
+
                 ItemStack result = p.target.copy();
 
                 // Apply main effect
                 PotionEnchantManager.addPotionEnchantment(result,
-                    new PotionEnchantData(p.effect, p.level - 1, true));
+                    new PotionEnchantData(p.effect, level - 1, true));
 
-                // Apply bonus effects
-                for (var be : p.bonuses) {
-                    if (be.effect != null) {
+                // Apply bonus effects（同样受等级上限约束）
+                if (p.bonuses != null) {
+                    for (var be : p.bonuses) {
+                        if (be.effect == null) continue;
+                        int bonusLevel = PotionEnchantManager.clampPotionLevel(be.level);
+                        if (bonusLevel <= 0) continue;
+                        ResourceLocation bonusId = net.minecraftforge.registries.ForgeRegistries.MOB_EFFECTS.getKey(be.effect);
+                        if (bonusId != null && PotionEnchantConfig.isEffectBlacklisted(bonusId)) continue;
                         PotionEnchantManager.addPotionEnchantment(result,
-                            new PotionEnchantData(be.effect, be.level - 1, true));
+                            new PotionEnchantData(be.effect, bonusLevel - 1, true));
                     }
                 }
 

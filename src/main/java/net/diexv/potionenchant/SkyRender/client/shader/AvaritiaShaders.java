@@ -131,6 +131,10 @@ public final class AvaritiaShaders {
             RenderType.CompositeState.builder()
                     .setShaderState(new RenderStateShard.ShaderStateShard(() -> cosmicShader))
                     .setDepthTestState(RenderStateShardAccess.LEQUAL_DEPTH_TEST)
+                    // GUI（快捷栏/物品栏）里物品模型自带深度，面板与槽位背景先画且写深度；
+                    // 没有朝向镜头的深度偏移就会被面板挡住（"物品栏里看不到物品/被盖住"）。
+                    // 与 AFTER_LEVEL 那几个类型保持一致；世界/手持渲染里只是减少 z-fighting。
+                    .setLayeringState(RenderStateShardAccess.SHADER_LAYER_DEPTH_BIAS)
                     .setLightmapState(RenderStateShardAccess.LIGHT_MAP)
                     .setTransparencyState(RenderStateShardAccess.TRANSLUCENT_TRANSPARENCY)
                     .setTextureState(RenderStateShardAccess.BLOCK_SHEET_MIPPED)

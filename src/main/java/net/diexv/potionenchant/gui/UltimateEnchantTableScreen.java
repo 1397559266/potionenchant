@@ -38,6 +38,10 @@ public class UltimateEnchantTableScreen extends Screen {
     private List<InvItem> invItems = new ArrayList<>();
     private int invScroll = 0;
     private ItemStack targetItem = ItemStack.EMPTY;
+    // 【性能】记录选中物品的槽位，渲染时用槽位比较代替 ItemStack.isSameItemSameTags 的深层 NBT 比较。
+    // 大 NBT 物品（背包/成捆物品）在物品栏网格里每帧比较 40 多次会非常慢。
+    private int targetInvIndex = -2;
+    private EquipmentSlot targetEquipSlot = null;
     private record EffectInfo(MobEffect effect, String name, boolean beneficial, boolean harmful, String effectId) {}
     private List<EffectInfo> allEffects = new ArrayList<>(), filteredEffects = new ArrayList<>();
     private EffectInfo selectedEffect;
@@ -57,6 +61,17 @@ public class UltimateEnchantTableScreen extends Screen {
     private int rightX, rightY, rightW, rightH;
     private String tooltipText = "";
     private int tooltipTimer = 0;
+
+    // 【性能】整合包里注册的药水效果/附魔可能有上千个。这些列表只依赖注册表，
+    // 不应该每次打开界面都重新遍历、取翻译名并排序（打开瞬间的卡顿）。
+    private static List<EffectInfo> cachedAllEffects;
+    private static int cachedEffectRegistrySize = -1;
+    private static List<EnchantInfo> cachedAllEnchants;
+    private static int cachedEnchantRegistrySize = -1;
+
+    // 经验值只在 tick 变化时重算；以前每帧调用两次 O(level) 的循环。
+    private int cachedTotalXp = -1;
+    private int cachedTotalXpTick = -1;
 
     public UltimateEnchantTableScreen(BlockPos pos) {
         super(Component.translatable("container.potionenchant.ultimate_enchant_table"));
@@ -85,11 +100,13 @@ public class UltimateEnchantTableScreen extends Screen {
 
     private void loadInventory() {
         invItems.clear(); if (player == null) return;
-        for (int i = 0; i < 36; i++) { ItemStack s = player.getInventory().getItem(i); if (!s.isEmpty()) invItems.add(new InvItem(s.copy(), i, null)); }
+        // 直接保存引用而不是 ItemStack.copy()：整合包里背包/物品的 NBT 可能非常大，
+        // 每 15 tick 深拷贝一次全部槽位会造成周期性卡顿。界面只读，引用足够。
+        for (int i = 0; i < 36; i++) { ItemStack s = player.getInventory().getItem(i); if (!s.isEmpty()) invItems.add(new InvItem(s, i, null)); }
         for (var slot : new EquipmentSlot[]{EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET}) {
-            ItemStack s = player.getItemBySlot(slot); if (!s.isEmpty()) invItems.add(new InvItem(s.copy(), -1, slot));
+            ItemStack s = player.getItemBySlot(slot); if (!s.isEmpty()) invItems.add(new InvItem(s, -1, slot));
         }
-        ItemStack oh = player.getOffhandItem(); if (!oh.isEmpty()) invItems.add(new InvItem(oh.copy(), -1, EquipmentSlot.OFFHAND));
+        ItemStack oh = player.getOffhandItem(); if (!oh.isEmpty()) invItems.add(new InvItem(oh, -1, EquipmentSlot.OFFHAND));
     }
 
     @Override
@@ -133,7 +150,8 @@ public class UltimateEnchantTableScreen extends Screen {
             g.renderOutline(sx, sy, cell, cell, 0xFF444444);
             InvItem item = invItems.get(i);
             if (item != null) {
-                boolean isSelected = !targetItem.isEmpty() && ItemStack.isSameItemSameTags(item.stack, targetItem);
+                boolean isSelected = !targetItem.isEmpty() && item.invIndex == targetInvIndex
+                        && item.equipSlot == targetEquipSlot;
                 if (isSelected) g.fill(sx, sy, sx + cell, sy + cell, 0x40FFAA00);
                 g.renderItem(item.stack, sx + 1, sy + 1);
                 if (isSelected) g.renderOutline(sx, sy, cell, cell, 0xFFFFAA00);
@@ -186,16 +204,26 @@ public class UltimateEnchantTableScreen extends Screen {
     }
 
     private void loadAllEffects() {
-        allEffects.clear();
+        int registrySize = ForgeRegistries.MOB_EFFECTS.getValues().size();
+        if (cachedAllEffects != null && cachedEffectRegistrySize == registrySize) {
+            allEffects = cachedAllEffects;
+            filteredEffects = new ArrayList<>(allEffects);
+            return;
+        }
+        List<EffectInfo> loaded = new ArrayList<>();
         java.util.Set<ResourceLocation> blacklisted = PotionEnchantConfig.getBlacklistedEffects();
         ForgeRegistries.MOB_EFFECTS.getValues().forEach(e -> {
             ResourceLocation id = ForgeRegistries.MOB_EFFECTS.getKey(e);
             if (id != null && blacklisted.contains(id)) return;
             String idStr = id != null ? id.toString() : "";
-            allEffects.add(new EffectInfo(e, e.getDisplayName().getString(), e.isBeneficial(),
+            loaded.add(new EffectInfo(e, e.getDisplayName().getString(), e.isBeneficial(),
                 e.getCategory() != MobEffectCategory.NEUTRAL && !e.isBeneficial(), idStr));
         });
-        allEffects.sort(Comparator.comparing(a -> a.name)); filteredEffects = new ArrayList<>(allEffects);
+        loaded.sort(Comparator.comparing(a -> a.name));
+        cachedAllEffects = loaded;
+        cachedEffectRegistrySize = registrySize;
+        allEffects = loaded;
+        filteredEffects = new ArrayList<>(allEffects);
     }
 
     private void renderEffectList(GuiGraphics g, int mx, int my) {
@@ -279,12 +307,22 @@ public class UltimateEnchantTableScreen extends Screen {
 
 
     private void loadAllEnchants() {
-        allEnchants.clear();
+        int registrySize = ForgeRegistries.ENCHANTMENTS.getValues().size();
+        if (cachedAllEnchants != null && cachedEnchantRegistrySize == registrySize) {
+            allEnchants = cachedAllEnchants;
+            filteredEnchants = new ArrayList<>(allEnchants);
+            return;
+        }
+        List<EnchantInfo> loaded = new ArrayList<>();
         ForgeRegistries.ENCHANTMENTS.getValues().forEach(e -> {
             ResourceLocation eid = ForgeRegistries.ENCHANTMENTS.getKey(e);
-            allEnchants.add(new EnchantInfo(e, Component.translatable(e.getDescriptionId()).getString(), eid != null ? eid.toString() : ""));
+            loaded.add(new EnchantInfo(e, Component.translatable(e.getDescriptionId()).getString(), eid != null ? eid.toString() : ""));
         });
-        allEnchants.sort(Comparator.comparing(a -> a.name)); filteredEnchants = new ArrayList<>(allEnchants);
+        loaded.sort(Comparator.comparing(a -> a.name));
+        cachedAllEnchants = loaded;
+        cachedEnchantRegistrySize = registrySize;
+        allEnchants = loaded;
+        filteredEnchants = new ArrayList<>(allEnchants);
     }
 
     private void renderEnchantList(GuiGraphics g, int mx, int my) {
@@ -391,9 +429,17 @@ public class UltimateEnchantTableScreen extends Screen {
     }
 
     private int getTotalXp(Player p) {
+        if (p == null) return 0;
+        // 每帧会调用两次；玩家等级可能很高（整合包经验泵），O(level) 循环不要每帧跑。
+        if (p.tickCount == cachedTotalXpTick && cachedTotalXp >= 0) {
+            return cachedTotalXp;
+        }
         int l = p.experienceLevel; int t = 0;
         for (int i = 0; i < l; i++) t += xpFor(i);
-        t += (int)(p.experienceProgress * xpFor(l)); return t;
+        t += (int)(p.experienceProgress * xpFor(l));
+        cachedTotalXpTick = p.tickCount;
+        cachedTotalXp = t;
+        return t;
     }
 
     private int xpFor(int l) {
@@ -578,7 +624,8 @@ public class UltimateEnchantTableScreen extends Screen {
         if (zmx >= rightX && zmx < rightX + rightW && zmy >= rightY && zmy < rightY + rightH) {
             int tgtY = rightY + 28;
             if (zmy >= tgtY && zmy < tgtY + 24 && zmx >= rightX + 6 && zmx < rightX + 30) {
-                targetItem = ItemStack.EMPTY; levelAdjustments.clear(); enchantLevelAdjustments.clear(); return true;
+                targetItem = ItemStack.EMPTY; targetInvIndex = -2; targetEquipSlot = null;
+                levelAdjustments.clear(); enchantLevelAdjustments.clear(); return true;
             }
             int cell = 18, cols = Math.min(9, (rightW - 16) / cell);
             int gridX = rightX + 6, gridY = tgtY + 30;
@@ -588,7 +635,10 @@ public class UltimateEnchantTableScreen extends Screen {
                 if (li >= 0 && li < invItems.size()) {
                     InvItem clicked = invItems.get(li);
                     if (clicked != null && !clicked.stack.isEmpty()) {
-                        targetItem = clicked.stack.copy(); levelAdjustments.clear(); enchantLevelAdjustments.clear();
+                        targetItem = clicked.stack.copy();
+                        targetInvIndex = clicked.invIndex;
+                        targetEquipSlot = clicked.equipSlot;
+                        levelAdjustments.clear(); enchantLevelAdjustments.clear();
                         selectedEffect = null; selectedEnchant = null; return true;
                     }
                 }

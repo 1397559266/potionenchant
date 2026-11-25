@@ -101,6 +101,8 @@ public class UniversalBottlePacketHandler {
                                 // 检查是否使用TargetLevel字段（新格式，支持直接设置目标等级）
                                 if (effectTag.contains("TargetLevel")) {
                                     int targetLevel = effectTag.getInt("TargetLevel");
+                                    // 服务端权威上限：配置改了以后，旧的/恶意的目标等级不能绕过
+                                    targetLevel = PotionEnchantManager.clampPotionLevel(targetLevel);
                                     int existingLevel = getExistingEnchantmentLevel(targetItem, effect);
                                     
                                     if (targetLevel > existingLevel) {

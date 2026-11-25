@@ -21,7 +21,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-@Mod.EventBusSubscriber
 public class CombinedEffectHandler {
 
     private final Map<UUID, Map<String, Integer>> playerEffectTimers = new HashMap<>();

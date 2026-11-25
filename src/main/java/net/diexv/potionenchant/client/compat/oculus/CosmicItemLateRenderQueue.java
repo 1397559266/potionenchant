@@ -28,8 +28,23 @@ import java.util.List;
 public final class CosmicItemLateRenderQueue {
     private static final List<Entry> ENTRIES = new ArrayList<>();
 
+    /** 诊断用：限制入队日志频率（每 2 秒最多一条） */
+    private static long lastEnqueueLog = 0L;
+
     public static void enqueue(CosmicBakeModel renderer, ItemStack stack, ItemDisplayContext context, PoseStack poseStack, int packedLight, int packedOverlay, BakedModel model, RenderType renderType) {
         PoseStack.Pose pose = poseStack.last();
+        // 诊断：把"到底有哪些上下文被延迟了"写进日志。
+        // 若这里出现 GUI / FIRST_PERSON_* 之外的上下文，说明延迟判定过宽；
+        // 若在 HUD 阶段（inWorld=false）仍出现 GUI，说明世界阶段标记泄漏 —— 两者都会造成
+        // "物品栏里不渲染 / 别处多一个模型"。频率限制避免刷屏。
+        long now = System.currentTimeMillis();
+        if (now - lastEnqueueLog > 2_000L) {
+            lastEnqueueLog = now;
+            net.diexv.potionenchant.PotionEnchantMod.LOGGER.info(
+                    "[Oculus延迟] 入队 context={} item={} inWorld={} 队列长度={}",
+                    context, net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.getItem()),
+                    WorldRenderPhase.isInWorldRender(), ENTRIES.size() + 1);
+        }
         ENTRIES.add(new Entry(renderer, stack.copy(), context, new Matrix4f(pose.pose()), new Matrix3f(pose.normal()), new Matrix4f(RenderSystem.getModelViewMatrix()), new Matrix4f(RenderSystem.getProjectionMatrix()), packedLight, packedOverlay, model, renderType));
     }
 
@@ -96,12 +111,21 @@ public final class CosmicItemLateRenderQueue {
                 }
                 entry.renderer().renderShaderLayer(entry.stack(), entry.context(), poseStack, buffers, entry.packedLight(), entry.packedOverlay(), entry.model(), entry.renderType(), true);
 
+                // 冲刷分两步，顺序很重要：
+                // 1) 先按【原来的固定顺序】冲刷自定义着色器层类型。
+                //    这些 RenderType 各自绑定自定义 shader / 纹理状态，乱序冲刷（无参 endBatch() 是
+                //    HashMap 迭代顺序）会把着色器与状态机搞乱，进而污染同一帧后续的 GUI/HUD 渲染
+                //    —— 表现为"物品栏里不渲染""别处多出一个模型"这类问题。
                 buffers.endBatch(AvaritiaShaders.COSMIC_ITEM_AFTER_LEVEL_RENDER_TYPE);
                 buffers.endBatch(AvaritiaShaders.COSMIC_HAND_AFTER_LEVEL_RENDER_TYPE);
                 buffers.endBatch(DiexvSwordShaders.SWORD_COSMIC_ITEM_AFTER_LEVEL_RENDER_TYPE);
                 buffers.endBatch(DiexvSwordShaders.SWORD_COSMIC_HAND_AFTER_LEVEL_RENDER_TYPE);
                 buffers.endBatch(PolygonRenderer.RenderTypes.HIGHLIGHT);
                 buffers.endBatch(DiexvSwordShaders.DIEXVSWORD_MESH_RENDER_TYPE);
+                // 2) 再冲刷"其余挂起类型"，把上一步没覆盖的几何清掉，避免顶点残留到别的阶段
+                //    用错矩阵画出来（雪花粒子按贴图分类型；月牙剑气用 UNLIT_ADDITIVE）。
+                //    放在最后，因此不会打乱第 1 步的自定义着色器顺序。
+                buffers.endBatch();
                 iterator.remove();
             }
         } finally {

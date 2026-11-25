@@ -25,6 +25,7 @@ public final class DiexvSwordShaders {
 
     // ========== 视觉控制参数（运行时修改立即生效） ==========
     public static boolean VOXEL_ENABLED = true;
+    /** GUI（物品栏/快捷栏）是否用体素网格：必须为 true —— 各界面显示的就是自实现模型本体，不能退回贴图 */
     public static boolean VOXEL_GUI_ENABLED = true;
     /** 体素厚度倍数：1.0 = 原版 json 模型的厚度（1/16 单位） */
     public static float Z_THICKNESS = 1.0F;
@@ -115,6 +116,11 @@ public final class DiexvSwordShaders {
             RenderType.CompositeState.builder()
                     .setShaderState(new RenderStateShard.ShaderStateShard(() -> diexvSwordMeshShader))
                     .setDepthTestState(RenderStateShardAccess.LEQUAL_DEPTH_TEST)
+                    // GUI 里体素网格是真实 3D 几何，会有一部分落在 GUI 平面之后，
+                    // 于是被先画的面板/槽位背景按深度挡住（表现为"物品栏里看不到剑，被盖住了"）。
+                    // 用本类已有的分层 shard（polygonOffset 朝镜头偏移）解决；
+                    // 在手持/世界渲染里它只是减少 z-fighting，无副作用。
+                    .setLayeringState(RenderStateShardAccess.SHADER_LAYER_DEPTH_BIAS)
                     .setTransparencyState(RenderStateShardAccess.TRANSLUCENT_TRANSPARENCY)
                     .setTextureState(RenderStateShardAccess.NO_TEXTURE)
                     .setCullState(RenderStateShardAccess.CULL)
@@ -128,6 +134,9 @@ public final class DiexvSwordShaders {
             RenderType.CompositeState.builder()
                     .setShaderState(new RenderStateShard.ShaderStateShard(() -> swordCosmicShader))
                     .setDepthTestState(RenderStateShardAccess.LEQUAL_DEPTH_TEST)
+                    // GUI（快捷栏/物品栏）里这一层跟着模型本体一起画，同样需要朝向镜头的深度偏移，
+                    // 否则会被先画的面板/槽位背景按深度挡住（"物品栏里看不到/被盖住"）。
+                    .setLayeringState(RenderStateShardAccess.SHADER_LAYER_DEPTH_BIAS)
                     .setLightmapState(RenderStateShardAccess.LIGHT_MAP)
                     .setTransparencyState(RenderStateShardAccess.TRANSLUCENT_TRANSPARENCY)
                     .setTextureState(RenderStateShardAccess.BLOCK_SHEET_MIPPED)

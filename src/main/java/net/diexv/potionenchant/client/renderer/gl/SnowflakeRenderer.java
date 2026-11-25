@@ -23,6 +23,21 @@ public class SnowflakeRenderer {
     private static final List<ResourceLocation> TEXTURES = new ArrayList<>();
     private static boolean texturesLoaded = false;
 
+    /**
+     * 【性能】RenderType 按贴图缓存。
+     *
+     * <p>以前每绘制一片雪花都调用 {@code additiveEntityTranslucent(tex)}，
+     * 它内部是 {@code RenderType.create(...)}，每次都会新建 RenderType / CompositeState /
+     * TextureStateShard。雪花渲染会被“每个带着色器的物品”各调用一次：
+     * 终极附魔台的物品栏网格 + 方块上 3 瓶 1 书 = 每帧数百个新的 RenderType，
+     * BufferSource 会把它们当成不同批次（数百次 draw call）并各自分配缓冲区，
+     * 开光影时还要反复切换管线 —— 这是“一打开终极附魔台就从 200 帧掉到 2 帧”的主因之一。
+     *
+     * <p>同一个 RenderType 可以安全复用（它只持有贴图位置和固定管线状态），
+     * 这样每张贴图最多只有一个批次。
+     */
+    private static final Map<ResourceLocation, net.minecraft.client.renderer.RenderType> RENDER_TYPES = new java.util.concurrent.ConcurrentHashMap<>();
+
     private static final float SPAWN_Y_TOP = 1.5f;
     private static final float SPAWN_Y_RANGE = 0.5f;
     private static final float MELT_START_Y = -0.2f;
@@ -62,6 +77,10 @@ public class SnowflakeRenderer {
                 f.render(poseStack, buffers, packedLight, packedOverlay, now);
             }
         }
+    }
+
+    private static net.minecraft.client.renderer.RenderType flakeRenderType(ResourceLocation texture) {
+        return RENDER_TYPES.computeIfAbsent(texture, PolygonRenderer.RenderTypes::additiveEntityTranslucent);
     }
 
     private static void ensureTexturesLoaded() {
@@ -132,7 +151,7 @@ public class SnowflakeRenderer {
             if (life <= 0f) return;
 
             ResourceLocation tex = TEXTURES.get(texIndex);
-            VertexConsumer cons = buffers.getBuffer(PolygonRenderer.RenderTypes.additiveEntityTranslucent(tex));
+            VertexConsumer cons = buffers.getBuffer(flakeRenderType(tex));
             Matrix4f mat = poseStack.last().pose();
 
             float alpha = life * 0.65f;

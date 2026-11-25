@@ -18,6 +18,25 @@ import java.util.List;
 public class PotionEnchantManager {
     private static final String NBT_KEY = "PotionEnchantments";
 
+    /** 服务端配置的“药水附魔最高等级”（1-based）。读取失败时退回一个安全值，避免配置未加载时误伤。 */
+    public static int getMaxPotionEnchantLevel() {
+        try {
+            return Math.max(1, PotionEnchantConfig.SERVER.maxPotionEnchantLevel.get());
+        } catch (Throwable t) {
+            return Integer.MAX_VALUE;
+        }
+    }
+
+    /** 把 1-based 等级夹到 [0, 配置上限]。0 表示应移除该附魔。 */
+    public static int clampPotionLevel(int level) {
+        return Math.max(0, Math.min(getMaxPotionEnchantLevel(), level));
+    }
+
+    /** 把 0-based amplifier 夹到配置上限对应的 amplifier。 */
+    public static int clampPotionAmplifier(int amplifier) {
+        return Math.max(0, Math.min(getMaxPotionEnchantLevel() - 1, amplifier));
+    }
+
     // 获取物品的所有药水附魔
     public static List<PotionEnchantData> getPotionEnchantments(ItemStack stack) {
         List<PotionEnchantData> enchantments = new ArrayList<>();
@@ -39,6 +58,25 @@ public class PotionEnchantManager {
 
     // 添加药水附魔到物品
     public static void addPotionEnchantment(ItemStack stack, PotionEnchantData data) {
+        if (stack == null || stack.isEmpty() || data == null || data.getEffect() == null) {
+            return;
+        }
+        // 【统一等级上限】所有写入路径（药水附魔台 / 终极附魔台 / 铁砧 / 万能药水瓶 / 指令）
+        // 最后都会走到这里。以前只有部分路径 clamp，铁砧和万能药水瓶能绕过配置，
+        // 出现“服务端把上限设成 2，却仍然能附魔出 3 级”的情况。
+        // 终极药水护符是设计上的例外（可叠加超过上限），保持原行为。
+        if (!isUltimatePotionAmulet(stack)) {
+            int level = clampPotionLevel(data.getAmplifier() + 1);
+            if (level <= 0) {
+                return;
+            }
+            if (level - 1 != data.getAmplifier()) {
+                data = new PotionEnchantData(data.getEffect(), level - 1, data.isArmorEnchant(), data.getColor());
+            }
+        }
+        if (data.getAmplifier() < 0) {
+            return;
+        }
         // Global blacklist check - prevent blacklisted effects from being applied anywhere
         if (data != null && data.getEffect() != null) {
             net.minecraft.resources.ResourceLocation effectId = net.minecraftforge.registries.ForgeRegistries.MOB_EFFECTS.getKey(data.getEffect());
@@ -57,15 +95,16 @@ public class PotionEnchantManager {
 
         // 检查是否已存在相同效果，如果存在则更新
         boolean found = false;
+        final PotionEnchantData finalData = data;
         for (int i = 0; i < enchantList.size(); i++) {
             CompoundTag enchantTag = enchantList.getCompound(i);
             ResourceLocation existingEffectId = ResourceLocationHelper.parse(enchantTag.getString("Effect"));
-            ResourceLocation newEffectId = ForgeRegistries.MOB_EFFECTS.getKey(data.getEffect());
+            ResourceLocation newEffectId = ForgeRegistries.MOB_EFFECTS.getKey(finalData.getEffect());
 
             if (existingEffectId.equals(newEffectId)) {
                 // 更新现有效果
-                data.saveToNBT().getAllKeys().forEach(key -> {
-                    enchantTag.put(key, data.saveToNBT().get(key));
+                finalData.saveToNBT().getAllKeys().forEach(key -> {
+                    enchantTag.put(key, finalData.saveToNBT().get(key));
                 });
                 found = true;
                 break;
@@ -73,7 +112,7 @@ public class PotionEnchantManager {
         }
 
         if (!found) {
-            enchantList.add(data.saveToNBT());
+            enchantList.add(finalData.saveToNBT());
         }
 
         tag.put(NBT_KEY, enchantList);
@@ -109,7 +148,7 @@ public class PotionEnchantManager {
                 // 终极药水护符不受等级上限限制
                 if (!isUltimatePotionAmulet(stack)) {
                     // 应用等级上限
-                    int maxLevel = PotionEnchantConfig.SERVER.maxPotionEnchantLevel.get();
+                    int maxLevel = getMaxPotionEnchantLevel();
                     newAmplifier = Math.min(newAmplifier, maxLevel - 1); // -1 因为amplifier从0开始
                 }
                 
@@ -122,7 +161,7 @@ public class PotionEnchantManager {
         if (!found) {
             // 对于新添加的效果，也要应用等级上限（如果不是终极药水护符）
             if (!isUltimatePotionAmulet(stack)) {
-                int maxLevel = PotionEnchantConfig.SERVER.maxPotionEnchantLevel.get();
+                int maxLevel = getMaxPotionEnchantLevel();
                 if (data.getAmplifier() >= maxLevel) {
                     data = new PotionEnchantData(data.getEffect(), maxLevel - 1, data.isArmorEnchant(), data.getColor());
                 }

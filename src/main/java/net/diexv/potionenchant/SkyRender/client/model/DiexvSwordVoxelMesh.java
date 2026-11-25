@@ -605,22 +605,12 @@ public final class DiexvSwordVoxelMesh {
     }
 
     /** 延迟构建（资源重载后自动重建） */
-    private static long lastBuiltLogMs = 0L;
-
     private static void ensureBuilt(TextureAtlasSprite sprite) {
         if (cachedSprite == sprite && cachedVoxels != null && cachedBlocks != null) return;
         cachedSprite = sprite;
         try {
             build(sprite);
             buildFailed = false;
-            if (cachedVoxels != null && !cachedVoxels.isEmpty()) {
-                long now = System.currentTimeMillis();
-                if (now - lastBuiltLogMs >= 5000L) { // 节流：资源重载反复重建时不刷屏
-                    lastBuiltLogMs = now;
-                    PotionEnchantMod.LOGGER.info("[DiexvSwordMesh] built {} pixels / {} merge blocks, shaderReady={}",
-                            cachedVoxels.size(), cachedBlocks.size(), DiexvSwordShaders.isMeshReady());
-                }
-            }
         } catch (Exception e) {
             buildFailed = true;
             cachedVoxels = null;

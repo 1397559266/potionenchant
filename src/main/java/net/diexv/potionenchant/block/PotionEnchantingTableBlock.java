@@ -58,6 +58,10 @@ public class PotionEnchantingTableBlock extends BaseEntityBlock {
 
     @OnlyIn(Dist.CLIENT)
     private static void openScreen(BlockPos pos) {
-        Minecraft.getInstance().setScreen(new PotionEnchantingTableScreen(pos));
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.screen instanceof PotionEnchantingTableScreen) {
+            return;   // 防止 use 被连续调用时反复重建界面
+        }
+        mc.setScreen(new PotionEnchantingTableScreen(pos));
     }
 }

@@ -20,7 +20,11 @@ public class SiphonEffect extends MobEffect {
 
     @SubscribeEvent
     public static void onLivingDamage(LivingDamageEvent event) {
-        if (event.getSource().getEntity() instanceof LivingEntity attacker) {
+        // 只在服务端结算：伤害事件双端都会触发，客户端执行这些改数值/回血逻辑只会产生
+        // "幽灵数值"（本地血量、伤害跳字与服务器不一致），服务端才是权威。
+        if (event.getEntity().level().isClientSide()) {
+            return;
+        }        if (event.getSource().getEntity() instanceof LivingEntity attacker) {
             if (!attacker.hasEffect(EffectRegistry.SIPHON.get())) return;
 
             int amplifier = attacker.getEffect(EffectRegistry.SIPHON.get()).getAmplifier();

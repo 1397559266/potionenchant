@@ -57,6 +57,12 @@ public class UltimateEnchantTableBlock extends BaseEntityBlock {
 
     @OnlyIn(Dist.CLIENT)
     private static void openScreen(BlockPos pos) {
-        Minecraft.getInstance().setScreen(new UltimateEnchantTableScreen(pos));
+        Minecraft mc = Minecraft.getInstance();
+        // 防止按住右键/其他模组每 tick 调用 use 时反复重建界面（每次重建都会重新 init、
+        // 刷新物品栏，表现为“一打开就巨卡”甚至闪烁）。
+        if (mc.screen instanceof UltimateEnchantTableScreen) {
+            return;
+        }
+        mc.setScreen(new UltimateEnchantTableScreen(pos));
     }
 }

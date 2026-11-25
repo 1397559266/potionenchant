@@ -35,6 +35,7 @@
   "client": [
     "ClientRespawnSpoofMixin",
     "CosmicAfterLevelMixin",
+    "ItemRendererGuiMixin",
     "LogoRendererMixin",
     "PlayerRendererMixin",
     "PotionEnchantTooltipMixin",

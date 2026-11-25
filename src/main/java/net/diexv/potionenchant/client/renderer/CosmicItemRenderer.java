@@ -68,9 +68,16 @@ public final class CosmicItemRenderer extends BlockEntityWithoutLevelRenderer {
         // 【物品展示框兼容】先把"已经排队的几何体"刷出去，再画我们的物品。
         // 原因：展示框本体（以及它前面的实体几何）先入队了，如果我们的物品和它在同一批里画，
         // 正视图与框体重叠的部分会被框体压住 —— 表现为"侧面能看到、正面看不到"。
-        // 先 endBatch() 让框体这一批先落地，我们的物品就落在自己后一趟批次里，重叠处按我们的绘制顺序取胜。
-        // （这也是原版 BEWLR（盾/三叉戟等）在 renderByItem 内部自己 endBatch 的同一个道理。）
-        if (buffers instanceof MultiBufferSource.BufferSource bufferSource) {
+        //
+        // 【但 GUI（物品栏/生存物品栏/快捷栏）绝不能这么做】
+        // GuiGraphics 是把面板、槽位背景、物品一起收集进同一个 BufferSource 批次、最后统一 flush 的。
+        // 这里一次无参 endBatch() 会把**面板/背景**提前落地，于是随后画的物品被它们按绘制顺序盖住 ——
+        // 表现为"所有带着色器的物品在物品栏里不显示 / 被面板盖住"，且与是否开光影无关。
+        // 注意：CosmicBakeModel 里按类型冲刷（endBatch(renderType)）是安全的，它只落地物品自己的类型，
+        // 不会打乱 GUI 自己的批次；问题只出在这个无参冲刷上。
+        boolean guiIcon = net.diexv.potionenchant.SkyRender.client.shader.AvaritiaShaders.inventoryRender
+                || ctx == ItemDisplayContext.GUI;
+        if (!guiIcon && buffers instanceof MultiBufferSource.BufferSource bufferSource) {
             bufferSource.endBatch();
         }
 

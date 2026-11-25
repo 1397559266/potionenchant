@@ -114,7 +114,12 @@ public class PotionEnchantMod {
         MinecraftForge.EVENT_BUS.register(new AnvilEventHandler());
         MinecraftForge.EVENT_BUS.register(new ArmorEffectHandler());
         MinecraftForge.EVENT_BUS.register(new ToolEffectHandler());
-        MinecraftForge.EVENT_BUS.register(new CuriosEffectHandler());
+        // Curios 是软依赖：只有安装了 Curios 才注册相关处理器（否则类加载会失败）。
+        if (net.minecraftforge.fml.ModList.get().isLoaded("curios")) {
+            MinecraftForge.EVENT_BUS.register(new CuriosEffectHandler());
+            // 重生时保留所有饰品：Curios 的 DropRulesEvent 兜底（低优先级，覆盖其他模组的掉落规则）
+            MinecraftForge.EVENT_BUS.register(new net.diexv.potionenchant.event.RevivalCuriosDropHandler());
+        }
         MinecraftForge.EVENT_BUS.register(new CombinedEffectHandler());
         MinecraftForge.EVENT_BUS.register(new MilkDrinkHandler());
         MinecraftForge.EVENT_BUS.register(new UltimatePotionAmuletHandler());
